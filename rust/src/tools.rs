@@ -1,6 +1,6 @@
 //! Accès à ffmpeg et ffprobe : dossier choisi par l'application, sinon le PATH.
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -23,6 +23,8 @@ pub fn cmd(name: &str) -> Command {
         }
         None => Command::new(name),
     };
+    // Sans console (application Windows), ffmpeg ne doit hériter d'aucune entrée ni sortie.
+    c.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

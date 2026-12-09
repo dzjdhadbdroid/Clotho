@@ -48,6 +48,15 @@ fn thumb_key(c: &Clip) -> i64 {
     ((c.start + c.end) * 5.0).round() as i64
 }
 
+#[allow(unused_variables)]
+fn reveal(p: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).creation_flags(0x0800_0000).spawn();
+    }
+}
+
 struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -68,6 +77,7 @@ struct App {
     requested: HashSet<i64>,
     busy: bool,
     status: String,
+    last_export: Option<PathBuf>,
     stage: Option<egui::TextureHandle>,
     player: Option<Player>,
     playlist: Vec<(f64, f64)>,
@@ -105,6 +115,7 @@ impl App {
             requested: HashSet::new(),
             busy: false,
             status: String::new(),
+            last_export: None,
             stage: None,
             player: None,
             playlist: Vec::new(),
@@ -205,7 +216,11 @@ impl App {
                 Msg::Exported(r) => {
                     self.busy = false;
                     self.status = match r {
-                        Ok(p) => format!("Montage enregistré : {}", p.display()),
+                        Ok(p) => {
+                            let msg = format!("Montage enregistré : {}", p.display());
+                            self.last_export = Some(p);
+                            msg
+                        }
                         Err(e) => format!("Erreur : {e}"),
                     };
                 }
@@ -224,6 +239,8 @@ impl App {
         let Some(out) = rfd::FileDialog::new().set_file_name(format!("{stem}-clotho.mp4")).add_filter("Vidéo MP4", &["mp4"]).save_file() else {
             return;
         };
+        let out = if out.extension().is_none() { out.with_extension("mp4") } else { out };
+        self.last_export = None;
         self.busy = true;
         self.status = "Création du montage…".into();
         let (tx, ctx, audio) = (self.tx.clone(), ctx.clone(), self.with_audio());
@@ -246,6 +263,23 @@ impl App {
         self.playlist = list;
         self.play_i = 0;
         self.start_current(ctx);
+    }
+
+    /// Lit uniquement les extraits cochés, à partir de l'instant `t` (puis depuis le début si rien ne suit).
+    fn play_kept(&mut self, ctx: &egui::Context, t: f64) {
+        let from = |t: f64| -> Vec<(f64, f64)> {
+            self.clips.iter().filter(|c| c.1 && c.0.end > t + 0.05).map(|c| (c.0.start.max(t), c.0.end)).collect()
+        };
+        let mut list = from(t);
+        if list.is_empty() {
+            list = from(0.0);
+        }
+        if list.is_empty() {
+            self.status = "Cochez au moins un extrait pour lancer la lecture.".into();
+        } else {
+            self.status.clear();
+            self.play_list(ctx, list);
+        }
     }
 
     fn start_current(&mut self, ctx: &egui::Context) {
@@ -379,7 +413,7 @@ impl App {
                 seek = waveform(ui, &a, &self.clips, self.cursor);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let label = if self.playlist.len() > 1 || (self.player.is_some() && self.playlist.len() == 1 && self.playlist[0].1 < a.dur) { "Arrêter" } else { "Lecture" };
+                    let label = if self.player.is_some() { "Arrêter" } else { "Lecture" };
                     if ui.selectable_label(false, label).clicked() {
                         toggle_all = true;
                     }
@@ -462,10 +496,6 @@ impl App {
                 if self.clips.is_empty() {
                     ui.label(RichText::new("Aucun passage ne correspond. Augmentez un critère ou changez de profil.").color(MUTED));
                 }
-                if !self.status.is_empty() {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(&self.status).color(MUTED));
-                }
             });
         });
         self.analysis = Some(a);
@@ -479,26 +509,18 @@ impl App {
             if self.player.is_some() {
                 self.stop_play();
             } else {
-                let from = if self.cursor >= self.analysis.as_ref().map(|a| a.dur - 0.5).unwrap_or(0.0) { 0.0 } else { self.cursor };
-                let dur = self.analysis.as_ref().map(|a| a.dur).unwrap_or(0.0);
-                self.play_list(ctx, vec![(from, dur)]);
+                self.play_kept(ctx, self.cursor);
             }
         }
         if toggle_all {
             if self.player.is_some() {
                 self.stop_play();
             } else {
-                let list: Vec<(f64, f64)> = self.clips.iter().filter(|c| c.1).map(|c| (c.0.start, c.0.end)).collect();
-                if list.is_empty() {
-                    self.status = "Cochez au moins un extrait.".into();
-                } else {
-                    self.play_list(ctx, list);
-                }
+                self.play_kept(ctx, 0.0);
             }
         }
         if let Some(t) = seek {
-            let dur = self.analysis.as_ref().map(|a| a.dur).unwrap_or(0.0);
-            self.play_list(ctx, vec![(t, dur)]);
+            self.play_kept(ctx, t);
         }
         if let Some(i) = preview {
             let (s, e) = (self.clips[i].0.start, self.clips[i].0.end);
@@ -581,6 +603,24 @@ impl eframe::App for App {
             });
             ui.add_space(8.0);
         });
+        if ready && self.analysis.is_some() && (!self.status.is_empty() || self.busy) {
+            egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if self.busy {
+                        ui.spinner();
+                    }
+                    let error = self.status.starts_with("Erreur");
+                    ui.label(RichText::new(&self.status).color(if error { Color32::from_rgb(235, 120, 110) } else { MUTED }));
+                    if let Some(p) = self.last_export.clone() {
+                        if ui.button("Afficher le fichier").clicked() {
+                            reveal(&p);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            });
+        }
         if !ready {
             self.setup_screen(ctx);
         } else if let Some(a) = self.analysis.take() {
