@@ -1,0 +1,22 @@
+[package]
+name = "clotho-app"
+version = "1.0.0"
+edition = "2021"
+description = "Clotho : application Windows qui repère les moments forts d'une vidéo"
+
+[[bin]]
+name = "Clotho"
+path = "src/main.rs"
+
+[dependencies]
+clotho_core = { package = "clotho", path = "../rust" }
+eframe = "0.29"
+rfd = "0.15"
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

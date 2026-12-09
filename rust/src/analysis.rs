@@ -1,7 +1,11 @@
 //! Mesures sur la vidéo : son (via ffmpeg, PCM mono 16 kHz) et image (images 64x36 une par pas).
 use std::f64::consts::PI;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use crate::tools;
+use std::process::Stdio;
+
+/// Rapport d'avancement : (part entre 0 et 1, texte).
+pub type Progress<'a> = &'a dyn Fn(f32, &str);
 
 pub struct Audio {
     pub vol: Vec<f64>,
@@ -39,7 +43,7 @@ pub fn norm(a: &[f64]) -> Vec<f64> {
 }
 
 pub fn probe_duration(path: &str) -> Result<f64, String> {
-    let out = Command::new("ffprobe")
+    let out = tools::cmd("ffprobe")
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
         .output()
         .map_err(|e| format!("ffprobe introuvable ({e}). Installez ffmpeg."))?;
@@ -52,7 +56,7 @@ pub fn probe_duration(path: &str) -> Result<f64, String> {
 }
 
 pub fn has_audio(path: &str) -> bool {
-    Command::new("ffprobe")
+    tools::cmd("ffprobe")
         .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", path])
         .output()
         .map(|o| !o.stdout.iter().all(|b| b.is_ascii_whitespace()))
@@ -64,10 +68,10 @@ fn push_hop(env: &mut Vec<f64>, band: &mut Vec<f64>, all: f64, voc: f64, cnt: us
     band.push(if all > 0.0 { (voc / all).min(1.0) } else { 0.0 });
 }
 
-fn analyse_audio(path: &str, dur: f64, n: usize) -> Result<Audio, String> {
+fn analyse_audio(path: &str, dur: f64, n: usize, progress: Progress) -> Result<Audio, String> {
     const SR: f64 = 16000.0;
     const HOP: usize = 1600; // 0,1 s
-    let mut child = Command::new("ffmpeg")
+    let mut child = tools::cmd("ffmpeg")
         .args(["-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -99,6 +103,9 @@ fn analyse_audio(path: &str, dur: f64, n: usize) -> Result<Audio, String> {
             cnt += 1;
             if cnt == HOP {
                 push_hop(&mut env, &mut band, all, voc, cnt);
+                if env.len() % 50 == 0 {
+                    progress(0.55 + 0.45 * (env.len() as f32 * 0.1 / dur as f32).min(1.0), "Analyse du son…");
+                }
                 all = 0.0;
                 voc = 0.0;
                 cnt = 0;
@@ -133,12 +140,12 @@ fn analyse_audio(path: &str, dur: f64, n: usize) -> Result<Audio, String> {
     Ok(Audio { vol: norm(&vol), burst: norm(&burst), voice, env })
 }
 
-fn analyse_video(path: &str, dur: f64, n: usize) -> Result<Video, String> {
+fn analyse_video(path: &str, dur: f64, n: usize, progress: Progress) -> Result<Video, String> {
     const W: usize = 64;
     const H: usize = 36;
     const FRAME: usize = W * H * 3;
     let fps = format!("fps={:.6},scale={W}:{H}", n as f64 / dur);
-    let mut child = Command::new("ffmpeg")
+    let mut child = tools::cmd("ffmpeg")
         .args(["-v", "error", "-i", path, "-an", "-vf", &fps, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -183,6 +190,9 @@ fn analyse_video(path: &str, dur: f64, n: usize) -> Result<Video, String> {
         }
         prev = Some((frame.clone(), h));
         i += 1;
+        if i % 5 == 0 {
+            progress(0.03 + 0.52 * i as f32 / n as f32, "Analyse de l'image…");
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -192,10 +202,23 @@ fn analyse_video(path: &str, dur: f64, n: usize) -> Result<Video, String> {
     Ok(Video { motion: norm(&motion), cut, look: norm(&look), dark })
 }
 
-pub fn analyse(path: &str) -> Result<Analysis, String> {
+pub fn analyse(path: &str, progress: Progress) -> Result<Analysis, String> {
+    progress(0.01, "Lecture de la vidéo…");
     let dur = probe_duration(path)?;
     let n = (dur.ceil() as usize).clamp(2, 900);
-    let video = analyse_video(path, dur, n)?;
-    let audio = if has_audio(path) { analyse_audio(path, dur, n).ok() } else { None };
+    let video = analyse_video(path, dur, n, progress)?;
+    let audio = if has_audio(path) { analyse_audio(path, dur, n, progress).ok() } else { None };
     Ok(Analysis { dur, n, audio, video })
+}
+
+/// Une image du film à l'instant `t` (RGB, 192x108) pour la vignette d'un extrait.
+pub fn thumbnail(path: &str, t: f64) -> Option<(usize, usize, Vec<u8>)> {
+    let out = tools::cmd("ffmpeg")
+        .args(["-v", "error", "-ss", &format!("{t:.2}"), "-i", path, "-frames:v", "1", "-vf"])
+        .arg("scale=192:108:force_original_aspect_ratio=decrease,pad=192:108:(ow-iw)/2:(oh-ih)/2")
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    (out.stdout.len() == 192 * 108 * 3).then(|| (192, 108, out.stdout))
 }

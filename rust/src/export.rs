@@ -1,6 +1,6 @@
 //! Création du montage avec ffmpeg (filtres trim + concat).
 use crate::select::Clip;
-use std::process::Command;
+use crate::tools;
 
 pub fn export(input: &str, output: &str, clips: &[Clip], with_audio: bool) -> Result<(), String> {
     if clips.is_empty() {
@@ -19,8 +19,8 @@ pub fn export(input: &str, output: &str, clips: &[Clip], with_audio: bool) -> Re
     script += &format!("{labels}concat=n={}:v=1:a={}[v]{}", clips.len(), with_audio as u8, if with_audio { "[a]" } else { "" });
     let file = std::env::temp_dir().join(format!("clotho-{}.txt", std::process::id()));
     std::fs::write(&file, script).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-stats", "-y", "-i", input, "-filter_complex_script"])
+    let mut cmd = tools::cmd("ffmpeg");
+    cmd.args(["-v", "error", "-y", "-i", input, "-filter_complex_script"])
         .arg(&file)
         .args(["-map", "[v]"]);
     if with_audio {

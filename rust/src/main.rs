@@ -1,8 +1,5 @@
-mod analysis;
-mod export;
-mod select;
-
-use select::{Clip, Params};
+use clotho_core::select::{self, Clip, Params};
+use clotho_core::{analysis, export};
 
 const AIDE: &str = "Clotho : repère les moments forts d'une vidéo (nécessite ffmpeg).
 
@@ -81,7 +78,7 @@ fn parse() -> Result<Args, String> {
 fn run() -> Result<(), String> {
     let args = parse()?;
     eprintln!("Analyse de {}…", args.input);
-    let a = analysis::analyse(&args.input)?;
+    let a = analysis::analyse(&args.input, &|_, _| {})?;
     if a.audio.is_none() {
         eprintln!("Pas de son exploitable : analyse de l'image seulement.");
     }

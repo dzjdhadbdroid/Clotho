@@ -4,6 +4,14 @@ version = "1.0.0"
 edition = "2021"
 description = "Repère les moments forts d'une vidéo et les exporte en montage"
 
+[lib]
+name = "clotho_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "clotho"
+path = "src/main.rs"
+
 [dependencies]
 
 [profile.release]
