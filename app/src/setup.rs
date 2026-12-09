@@ -29,7 +29,7 @@ fn base_dir() -> Result<PathBuf, String> {
 pub fn run(report: &dyn Fn(State)) -> Result<(), String> {
     report(State::Checking);
     let dir = base_dir()?;
-    if dir.join("ffmpeg.exe").exists() && dir.join("ffprobe.exe").exists() {
+    if ["ffmpeg.exe", "ffprobe.exe", "ffplay.exe"].iter().all(|f| dir.join(f).exists()) {
         tools::set_dir(dir);
         if tools::available() {
             return Ok(());
@@ -108,7 +108,7 @@ fn unzip(zip_path: &PathBuf, dir: &PathBuf) -> Result<(), String> {
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().replace('\\', "/");
-        for exe in ["ffmpeg.exe", "ffprobe.exe"] {
+        for exe in ["ffmpeg.exe", "ffprobe.exe", "ffplay.exe"] {
             if name.ends_with(&format!("/bin/{exe}")) {
                 let mut out = File::create(dir.join(exe)).map_err(|e| e.to_string())?;
                 std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
@@ -116,7 +116,7 @@ fn unzip(zip_path: &PathBuf, dir: &PathBuf) -> Result<(), String> {
             }
         }
     }
-    if found < 2 {
+    if found < 3 {
         return Err("L'archive de ffmpeg ne contient pas ce qui est attendu.".into());
     }
     Ok(())

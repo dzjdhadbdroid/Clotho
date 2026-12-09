@@ -211,14 +211,15 @@ pub fn analyse(path: &str, progress: Progress) -> Result<Analysis, String> {
     Ok(Analysis { dur, n, audio, video })
 }
 
-/// Une image du film à l'instant `t` (RGB, 192x108) pour la vignette d'un extrait.
-pub fn thumbnail(path: &str, t: f64) -> Option<(usize, usize, Vec<u8>)> {
+/// Une image du film à l'instant `t` (RGB, w x h, bandes noires si besoin).
+pub fn thumbnail(path: &str, t: f64, w: usize, h: usize) -> Option<(usize, usize, Vec<u8>)> {
+    let filter = format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
     let out = tools::cmd("ffmpeg")
         .args(["-v", "error", "-ss", &format!("{t:.2}"), "-i", path, "-frames:v", "1", "-vf"])
-        .arg("scale=192:108:force_original_aspect_ratio=decrease,pad=192:108:(ow-iw)/2:(oh-ih)/2")
+        .arg(filter)
         .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    (out.stdout.len() == 192 * 108 * 3).then(|| (192, 108, out.stdout))
+    (out.stdout.len() == w * h * 3).then(|| (w, h, out.stdout))
 }

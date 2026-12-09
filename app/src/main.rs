@@ -1,11 +1,13 @@
 #![windows_subsystem = "windows"]
 
+mod player;
 mod setup;
 
 use clotho_core::analysis::{self, Analysis};
 use clotho_core::export;
 use clotho_core::select::{self, Clip, Params, CRIT, PRESETS};
 use eframe::egui::{self, Color32, RichText};
+use player::Player;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -23,8 +25,8 @@ enum Msg {
     Progress(f32, String),
     Analysed(Result<Analysis, String>),
     Thumb(i64, Option<(usize, usize, Vec<u8>)>),
+    Still(Option<(usize, usize, Vec<u8>)>),
     Exported(Result<PathBuf, String>),
-    Preview(Result<PathBuf, String>),
 }
 
 fn emit(tx: &Sender<Msg>, ctx: &egui::Context, m: Msg) {
@@ -44,19 +46,6 @@ fn fmt(s: f64) -> String {
 
 fn thumb_key(c: &Clip) -> i64 {
     ((c.start + c.end) * 5.0).round() as i64
-}
-
-#[allow(unused_variables)]
-fn open_file(p: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(p).creation_flags(0x0800_0000).spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
-    }
 }
 
 struct App {
@@ -79,6 +68,11 @@ struct App {
     requested: HashSet<i64>,
     busy: bool,
     status: String,
+    stage: Option<egui::TextureHandle>,
+    player: Option<Player>,
+    playlist: Vec<(f64, f64)>,
+    play_i: usize,
+    cursor: f64,
 }
 
 impl App {
@@ -111,6 +105,11 @@ impl App {
             requested: HashSet::new(),
             busy: false,
             status: String::new(),
+            stage: None,
+            player: None,
+            playlist: Vec::new(),
+            play_i: 0,
+            cursor: 0.0,
         };
         app.start_setup(&cc.egui_ctx);
         app
@@ -129,6 +128,10 @@ impl App {
     }
 
     fn open(&mut self, ctx: &egui::Context, p: PathBuf) {
+        self.player = None;
+        self.playlist.clear();
+        self.stage = None;
+        self.cursor = 0.0;
         self.analysis = None;
         self.clips.clear();
         self.thumbs.clear();
@@ -156,7 +159,7 @@ impl App {
             if self.requested.insert(key) {
                 let (tx, ctx, path, t) = (self.tx.clone(), ctx.clone(), path.clone(), (c.start + c.end) / 2.0);
                 std::thread::spawn(move || {
-                    let img = analysis::thumbnail(&path.to_string_lossy(), t);
+                    let img = analysis::thumbnail(&path.to_string_lossy(), t, 192, 108);
                     emit(&tx, &ctx, Msg::Thumb(key, img));
                 });
             }
@@ -172,8 +175,16 @@ impl App {
                     self.progress = None;
                     match r {
                         Ok(a) => {
+                            let still = (a.dur * 0.1).min(2.0);
                             self.analysis = Some(a);
                             self.repick(ctx);
+                            if let Some(path) = self.path.clone() {
+                                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                                std::thread::spawn(move || {
+                                    let img = analysis::thumbnail(&path.to_string_lossy(), still, player::W, player::H);
+                                    emit(&tx, &ctx, Msg::Still(img));
+                                });
+                            }
                         }
                         Err(e) => self.status = format!("Erreur : {e}"),
                     }
@@ -184,22 +195,19 @@ impl App {
                         self.thumbs.insert(k, tex);
                     }
                 }
+                Msg::Still(img) => {
+                    if self.player.is_none() {
+                        if let Some((w, h, rgb)) = img {
+                            self.show_frame(ctx, w, h, &rgb);
+                        }
+                    }
+                }
                 Msg::Exported(r) => {
                     self.busy = false;
                     self.status = match r {
                         Ok(p) => format!("Montage enregistré : {}", p.display()),
                         Err(e) => format!("Erreur : {e}"),
                     };
-                }
-                Msg::Preview(r) => {
-                    self.busy = false;
-                    match r {
-                        Ok(p) => {
-                            open_file(&p);
-                            self.status = "Aperçu ouvert dans votre lecteur vidéo.".into();
-                        }
-                        Err(e) => self.status = format!("Erreur : {e}"),
-                    }
                 }
             }
         }
@@ -225,17 +233,56 @@ impl App {
         });
     }
 
-    fn preview(&mut self, ctx: &egui::Context, idx: usize) {
+    fn show_frame(&mut self, ctx: &egui::Context, w: usize, h: usize, rgb: &[u8]) {
+        let img = egui::ColorImage::from_rgb([w, h], rgb);
+        match &mut self.stage {
+            Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+            None => self.stage = Some(ctx.load_texture("stage", img, egui::TextureOptions::LINEAR)),
+        }
+    }
+
+    fn play_list(&mut self, ctx: &egui::Context, list: Vec<(f64, f64)>) {
+        self.player = None;
+        self.playlist = list;
+        self.play_i = 0;
+        self.start_current(ctx);
+    }
+
+    fn start_current(&mut self, ctx: &egui::Context) {
         let Some(path) = self.path.clone() else { return };
-        let clip = self.clips[idx].0.clone();
-        let tmp = std::env::temp_dir().join(format!("clotho-apercu-{idx}.mp4"));
-        self.busy = true;
-        self.status = "Préparation de l'aperçu…".into();
-        let (tx, ctx, audio) = (self.tx.clone(), ctx.clone(), self.with_audio());
-        std::thread::spawn(move || {
-            let r = export::export(&path.to_string_lossy(), &tmp.to_string_lossy(), &[clip], audio).map(|_| tmp.clone());
-            emit(&tx, &ctx, Msg::Preview(r));
-        });
+        match self.playlist.get(self.play_i).copied() {
+            Some((s, e)) => self.player = Some(Player::start(&path.to_string_lossy(), s, e, self.with_audio(), ctx)),
+            None => self.player = None,
+        }
+    }
+
+    fn stop_play(&mut self) {
+        self.player = None;
+        self.playlist.clear();
+    }
+
+    /// Reçoit les images du lecteur et passe à l'extrait suivant quand il se termine.
+    fn tick(&mut self, ctx: &egui::Context) {
+        let mut last = None;
+        let mut finished = false;
+        if let Some(p) = &self.player {
+            while let Ok(f) = p.rx.try_recv() {
+                last = Some(f);
+            }
+            self.cursor = p.pos();
+            finished = p.finished();
+        }
+        if let Some(f) = last {
+            self.show_frame(ctx, player::W, player::H, &f);
+        }
+        if finished {
+            self.play_i += 1;
+            if self.play_i < self.playlist.len() {
+                self.start_current(ctx);
+            } else {
+                self.stop_play();
+            }
+        }
     }
 
     fn pick_file(&mut self, ctx: &egui::Context) {
@@ -302,11 +349,40 @@ impl App {
 
     fn main_screen(&mut self, ctx: &egui::Context, a: Analysis) -> Analysis {
         let (mut changed, mut export_req, mut preview) = (false, false, None);
+        let (mut toggle_stage, mut toggle_all, mut seek) = (false, false, None);
+        let max_h = ctx.screen_rect().height() * 0.5;
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                waveform(ui, &a, &self.clips);
+                let h = (ui.available_width() * 9.0 / 16.0).min(max_h).max(200.0);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 8.0, Color32::BLACK);
+                if let Some(t) = &self.stage {
+                    let sz = t.size_vec2();
+                    let scale = (rect.width() / sz.x).min(rect.height() / sz.y);
+                    let r = egui::Rect::from_center_size(rect.center(), sz * scale);
+                    painter.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                if self.player.is_none() {
+                    painter.circle_filled(rect.center(), 28.0, Color32::from_black_alpha(150));
+                    let c = rect.center();
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![egui::pos2(c.x - 8.0, c.y - 13.0), egui::pos2(c.x - 8.0, c.y + 13.0), egui::pos2(c.x + 14.0, c.y)],
+                        GOLD,
+                        egui::Stroke::NONE,
+                    ));
+                }
+                if resp.clicked() {
+                    toggle_stage = true;
+                }
+                ui.add_space(8.0);
+                seek = waveform(ui, &a, &self.clips, self.cursor);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    let label = if self.playlist.len() > 1 || (self.player.is_some() && self.playlist.len() == 1 && self.playlist[0].1 < a.dur) { "Arrêter" } else { "Lecture" };
+                    if ui.selectable_label(false, label).clicked() {
+                        toggle_all = true;
+                    }
                     for i in 0..PRESETS.len() {
                         if ui.selectable_label(self.preset == Some(i), LABELS[i]).clicked() {
                             self.weights = PRESETS[i].1;
@@ -377,7 +453,7 @@ impl App {
                                 }
                             });
                             ui.label(RichText::new(self.clips[idx].0.reason.clone()).color(MUTED).small());
-                            if ui.add_enabled(!self.busy, egui::Button::new("Voir")).clicked() {
+                            if ui.button("Voir").clicked() {
                                 preview = Some(idx);
                             }
                         });
@@ -399,17 +475,44 @@ impl App {
         if export_req {
             self.export(ctx);
         }
+        if toggle_stage {
+            if self.player.is_some() {
+                self.stop_play();
+            } else {
+                let from = if self.cursor >= self.analysis.as_ref().map(|a| a.dur - 0.5).unwrap_or(0.0) { 0.0 } else { self.cursor };
+                let dur = self.analysis.as_ref().map(|a| a.dur).unwrap_or(0.0);
+                self.play_list(ctx, vec![(from, dur)]);
+            }
+        }
+        if toggle_all {
+            if self.player.is_some() {
+                self.stop_play();
+            } else {
+                let list: Vec<(f64, f64)> = self.clips.iter().filter(|c| c.1).map(|c| (c.0.start, c.0.end)).collect();
+                if list.is_empty() {
+                    self.status = "Cochez au moins un extrait.".into();
+                } else {
+                    self.play_list(ctx, list);
+                }
+            }
+        }
+        if let Some(t) = seek {
+            let dur = self.analysis.as_ref().map(|a| a.dur).unwrap_or(0.0);
+            self.play_list(ctx, vec![(t, dur)]);
+        }
         if let Some(i) = preview {
-            self.preview(ctx, i);
+            let (s, e) = (self.clips[i].0.start, self.clips[i].0.end);
+            self.play_list(ctx, vec![(s, e)]);
         }
         self.analysis.take().unwrap()
     }
 }
 
-fn waveform(ui: &mut egui::Ui, a: &Analysis, clips: &[(Clip, bool)]) {
+/// Dessine l'onde et renvoie l'instant cliqué, s'il y en a un.
+fn waveform(ui: &mut egui::Ui, a: &Analysis, clips: &[(Clip, bool)], cursor: f64) -> Option<f64> {
     const H: f32 = 68.0;
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, H), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, H), egui::Sense::click());
     let painter = ui.painter_at(rect);
     let count = ((w / 6.0) as usize).max(1);
     let src: &[f64] = match &a.audio {
@@ -438,13 +541,22 @@ fn waveform(ui: &mut egui::Ui, a: &Analysis, clips: &[(Clip, bool)]) {
         };
         painter.rect_filled(r, 0.0, color);
     }
+    let x = rect.left() + (cursor / a.dur) as f32 * rect.width();
+    painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(1.5, H)), 0.0, Color32::WHITE);
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            return Some(((pos.x - rect.left()) / rect.width()).clamp(0.0, 0.999) as f64 * a.dur);
+        }
+    }
+    None
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        self.tick(ctx);
         let ready = matches!(self.setup, setup::State::Ready);
-        if self.progress.is_some() || self.busy || matches!(self.setup, setup::State::Downloading(..)) {
+        if self.progress.is_some() || self.busy || self.player.is_some() || matches!(self.setup, setup::State::Downloading(..)) {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
         if ready && self.progress.is_none() {
