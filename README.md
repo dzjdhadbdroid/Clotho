@@ -17,3 +17,7 @@ Chaque seconde reçoit une note à partir de six critères pondérés : volume, 
 - Elle ne comprend ni les paroles ni le sens des scènes.
 - Le montage est enregistré en temps réel, onglet affiché.
 - Au-delà d'environ 700 Mo, seule l'image est analysée.
+
+## Version Rust
+
+Une version en ligne de commande, écrite en Rust, est dans le dossier [`rust/`](rust/). Elle s'appuie sur `ffmpeg` et reprend les mêmes critères et profils. Voir [`rust/README.md`](rust/README.md).

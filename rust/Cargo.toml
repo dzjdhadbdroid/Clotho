@@ -1,0 +1,11 @@
+[package]
+name = "clotho"
+version = "1.0.0"
+edition = "2021"
+description = "Repère les moments forts d'une vidéo et les exporte en montage"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
