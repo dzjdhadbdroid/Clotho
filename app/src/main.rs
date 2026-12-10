@@ -78,6 +78,7 @@ struct App {
     busy: bool,
     status: String,
     last_export: Option<PathBuf>,
+    sync_ms: f64,
     stage: Option<egui::TextureHandle>,
     player: Option<Player>,
     playlist: Vec<(f64, f64)>,
@@ -116,6 +117,7 @@ impl App {
             busy: false,
             status: String::new(),
             last_export: None,
+            sync_ms: 0.0,
             stage: None,
             player: None,
             playlist: Vec::new(),
@@ -285,7 +287,7 @@ impl App {
     fn start_current(&mut self, ctx: &egui::Context) {
         let Some(path) = self.path.clone() else { return };
         match self.playlist.get(self.play_i).copied() {
-            Some((s, e)) => self.player = Some(Player::start(&path.to_string_lossy(), s, e, self.with_audio(), ctx)),
+            Some((s, e)) => self.player = Some(Player::start(&path.to_string_lossy(), s, e, self.with_audio(), self.sync_ms, ctx)),
             None => self.player = None,
         }
     }
@@ -456,6 +458,7 @@ impl App {
                                 changed = true;
                             }
                         }
+                        ui.add(egui::Slider::new(&mut self.sync_ms, -500.0..=500.0).step_by(10.0).suffix(" ms").text("Décalage de l'image (si le son n'est pas raccord)"));
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             changed |= ui.add_enabled(a.audio.is_some(), egui::Checkbox::new(&mut self.snap, "Couper pendant les silences")).changed();

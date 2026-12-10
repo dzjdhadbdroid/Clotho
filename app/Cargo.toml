@@ -1,6 +1,6 @@
 [package]
 name = "clotho-app"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Clotho : application Windows qui repère les moments forts d'une vidéo"
 

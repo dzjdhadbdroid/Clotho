@@ -1,53 +1,104 @@
-//! Lecteur intégré : images décodées par ffmpeg (25 par seconde), son joué par ffplay.
+//! Lecteur intégré : le son est joué par ffplay, dont l'horloge sert de référence ;
+//! les images sont décodées par ffmpeg et affichées quand l'horloge les atteint.
+use clotho_core::playclock::parse_status;
 use clotho_core::tools;
 use eframe::egui;
 use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const W: usize = 640;
 pub const H: usize = 360;
 const FPS: f64 = 25.0;
-/// Délai de démarrage de ffplay, pour que l'image et le son partent ensemble.
-const AUDIO_LEAD: f64 = 0.35;
+
+/// Horloge commune : la position annoncée par ffplay, prolongée entre deux annonces.
+struct Timeline {
+    start: f64,
+    end: f64,
+    spawned: Instant,
+    audio: bool,
+    clock: Mutex<Option<(f64, Instant)>>,
+}
+
+impl Timeline {
+    fn set(&self, t: f64) {
+        *self.clock.lock().unwrap() = Some((t, Instant::now()));
+    }
+
+    fn now(&self) -> f64 {
+        if let Some((t, at)) = *self.clock.lock().unwrap() {
+            return (t + at.elapsed().as_secs_f64()).clamp(self.start, self.end);
+        }
+        let waited = self.spawned.elapsed().as_secs_f64();
+        if self.audio && waited < 2.5 {
+            return self.start; // on attend le démarrage du son
+        }
+        (self.start + waited - if self.audio { 0.0 } else { 0.05 }).clamp(self.start, self.end)
+    }
+}
 
 pub struct Player {
     pub start: f64,
     pub end: f64,
-    t0: Instant,
+    tl: Arc<Timeline>,
     stop: Arc<AtomicBool>,
     pub rx: Receiver<Vec<u8>>,
     audio: Option<Child>,
 }
 
 impl Player {
-    /// Lit la vidéo de `start` à `end` (en secondes).
-    pub fn start(path: &str, start: f64, end: f64, with_audio: bool, ctx: &egui::Context) -> Player {
+    /// Lit la vidéo de `start` à `end` (en secondes). `shift_ms` retarde (positif) ou avance (négatif) l'image.
+    pub fn start(path: &str, start: f64, end: f64, with_audio: bool, shift_ms: f64, ctx: &egui::Context) -> Player {
         let dur = (end - start).max(0.1);
-        let audio = if with_audio {
+        let mut audio = if with_audio {
             tools::cmd("ffplay")
-                .args(["-v", "quiet", "-nodisp", "-vn", "-autoexit", "-ss", &format!("{start:.3}"), "-t", &format!("{dur:.3}"), path])
-                .stdin(Stdio::null())
+                .args(["-hide_banner", "-v", "info", "-nodisp", "-vn", "-autoexit", "-ss", &format!("{start:.3}"), "-t", &format!("{dur:.3}"), path])
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .ok()
         } else {
             None
         };
-        let t0 = Instant::now() + Duration::from_secs_f64(if audio.is_some() { AUDIO_LEAD } else { 0.05 });
+        let tl = Arc::new(Timeline { start, end, spawned: Instant::now(), audio: audio.is_some(), clock: Mutex::new(None) });
+        if let Some(mut err) = audio.as_mut().and_then(|c| c.stderr.take()) {
+            let tl = tl.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut line = String::new();
+                let mut offset: Option<f64> = None;
+                loop {
+                    let k = match err.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => k,
+                    };
+                    for &b in &buf[..k] {
+                        if b == b'\r' || b == b'\n' {
+                            if let Some(t) = parse_status(&line) {
+                                // si l'horloge ne part pas de l'instant demandé, on la recale sur lui
+                                let o = *offset.get_or_insert_with(|| if (t - start).abs() > 1.0 { start - t } else { 0.0 });
+                                tl.set(t + o);
+                            }
+                            line.clear();
+                        } else if line.len() < 400 {
+                            line.push(b as char);
+                        }
+                    }
+                }
+            });
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = sync_channel::<Vec<u8>>(1);
-        let (path, stop2, ctx) = (path.to_string(), stop.clone(), ctx.clone());
+        let (path, stop2, ctx, tl2) = (path.to_string(), stop.clone(), ctx.clone(), tl.clone());
+        let shift = shift_ms / 1000.0;
         std::thread::spawn(move || {
             let filter = format!("fps=25,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2");
             let spawned = tools::cmd("ffmpeg")
                 .args(["-v", "error", "-ss", &format!("{start:.3}"), "-i", &path, "-t", &format!("{dur:.3}"), "-an", "-vf", &filter])
                 .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
-                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn();
@@ -63,35 +114,39 @@ impl Player {
                         Ok(k) => got += k,
                     }
                 }
-                let due = t0 + Duration::from_secs_f64(i as f64 / FPS);
-                let now = Instant::now();
-                if due > now {
-                    std::thread::sleep(due - now);
+                let due = start + i as f64 / FPS + shift;
+                i += 1;
+                loop {
+                    if stop2.load(Ordering::Relaxed) {
+                        break 'frames;
+                    }
+                    let now = tl2.now();
+                    if now >= due - 0.005 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs_f64((due - now).min(0.02)));
                 }
-                if stop2.load(Ordering::Relaxed) || tx.send(frame).is_err() {
+                if tl2.now() > due + 0.15 {
+                    continue; // image trop en retard : on la saute pour rattraper le son
+                }
+                if tx.send(frame).is_err() {
                     break;
                 }
                 ctx.request_repaint();
-                i += 1;
             }
             let _ = child.kill();
             let _ = child.wait();
         });
-        Player { start, end, t0, stop, rx, audio }
+        Player { start, end, tl, stop, rx, audio }
     }
 
     /// Instant actuel de la lecture, en secondes dans la vidéo.
     pub fn pos(&self) -> f64 {
-        let now = Instant::now();
-        if now < self.t0 {
-            self.start
-        } else {
-            (self.start + now.duration_since(self.t0).as_secs_f64()).min(self.end)
-        }
+        self.tl.now()
     }
 
     pub fn finished(&self) -> bool {
-        self.pos() >= self.end
+        self.tl.now() >= self.end - 0.02 || self.tl.spawned.elapsed().as_secs_f64() > (self.end - self.start) + 4.0
     }
 }
 
